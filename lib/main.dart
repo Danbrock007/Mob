@@ -23,7 +23,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 const Color kDark = Color(0xFF222222);
 const Color kRed = Color(0xFFC9131F);
-const Color kLight = Color(0xFFF6F6F6);
+const Color kLight = Color(0xFFF3F5F9);
 
 String cleanHtml(dynamic value) {
   final raw = value?.toString() ?? '';
@@ -568,25 +568,34 @@ class _LoginScreenState extends State<LoginScreen> {
 class OrderNotificationService {
   static final FlutterLocalNotificationsPlugin plugin = FlutterLocalNotificationsPlugin();
   static Timer? timer;
+  static bool checking = false;
+  static bool active = false;
 
   static Future<void> start() async {
+    active = true;
     const android = AndroidInitializationSettings('@mipmap/ic_launcher');
     const settings = InitializationSettings(android: android);
     await plugin.initialize(settings);
     await plugin
         .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
         ?.requestNotificationsPermission();
+    if (!active) return;
     await check();
+    if (!active) return;
     timer?.cancel();
     timer = Timer.periodic(const Duration(seconds: 60), (_) => check());
   }
 
   static Future<void> stop() async {
+    active = false;
     timer?.cancel();
     timer = null;
   }
 
   static Future<void> check() async {
+    if (!active || checking) return;
+    checking = true;
+    final key = 'last_notified_order_id:${api.baseUrl}:${api.username}';
     try {
       final result = await api.get('/orders', <String, String>{'page': '1', 'per_page': '1'});
       final items = List<dynamic>.from(result['items'] ?? <dynamic>[]);
@@ -594,9 +603,10 @@ class OrderNotificationService {
       final order = Map<String, dynamic>.from(items.first as Map);
       final currentId = int.tryParse('${order['id']}') ?? 0;
       final prefs = await SharedPreferences.getInstance();
-      final lastId = prefs.getInt('last_notified_order_id') ?? 0;
+      final lastId = prefs.getInt(key) ?? 0;
+      if (!active || key != 'last_notified_order_id:${api.baseUrl}:${api.username}') return;
       if (lastId == 0) {
-        await prefs.setInt('last_notified_order_id', currentId);
+        await prefs.setInt(key, currentId);
         return;
       }
       if (currentId > lastId) {
@@ -616,9 +626,13 @@ class OrderNotificationService {
           '${cleanHtml(order['customer_name'])} • ${money(order['total'], symbol)}',
           details,
         );
-        await prefs.setInt('last_notified_order_id', currentId);
+        await prefs.setInt(key, currentId);
       }
-    } catch (_) {}
+    } catch (error) {
+      debugPrint('Order notification check failed: ${error.runtimeType}');
+    } finally {
+      checking = false;
+    }
   }
 }
 
@@ -636,19 +650,26 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int selectedIndex = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     OrderNotificationService.start();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     OrderNotificationService.stop();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) OrderNotificationService.check();
   }
 
   final List<Widget> pages = const <Widget>[
@@ -820,6 +841,113 @@ class _MainShellState extends State<MainShell> {
 }
 
 
+class ReportGrid extends StatelessWidget {
+  const ReportGrid({super.key, required this.values});
+  final Map<String, String> values;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+    final columns = box.maxWidth >= 950 ? 4 : box.maxWidth >= 340 ? 2 : 1;
+    final width = (box.maxWidth - 12 * (columns - 1)) / columns;
+    return Wrap(spacing: 12, runSpacing: 12, children: [
+      for (final entry in values.entries)
+        SizedBox(width: width, child: MetricCard(
+          title: entry.key, value: entry.value, icon: Icons.insights_outlined,
+        )),
+    ]);
+  });
+}
+
+class ResponsiveReportTable extends StatelessWidget {
+  const ResponsiveReportTable({super.key, required this.columns, required this.rows});
+  final List<String> columns;
+  final List<List<String>> rows;
+
+  @override
+  Widget build(BuildContext context) {
+    if (rows.isEmpty) return const Text('No rows for this date range.');
+    return LayoutBuilder(builder: (context, box) {
+      if (box.maxWidth < 660) {
+        return Column(children: [
+          for (final row in rows)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Card(child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Text(row.first, style: Theme.of(context).textTheme.titleMedium),
+                  for (var i = 1; i < columns.length; i++)
+                    Padding(padding: const EdgeInsets.only(top: 8), child: Row(children: [
+                      Expanded(child: Text(columns[i])),
+                      Flexible(child: Text(row[i], textAlign: TextAlign.end,
+                        style: const TextStyle(fontWeight: FontWeight.w700))),
+                    ])),
+                ]),
+              )),
+            ),
+        ]);
+      }
+      return Card(child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minWidth: box.maxWidth),
+          child: DataTable(
+            headingRowColor: WidgetStatePropertyAll(kRed.withValues(alpha: .06)),
+            columns: [for (final column in columns) DataColumn(label: Text(column))],
+            rows: [for (final row in rows) DataRow(cells: [for (final cell in row) DataCell(Text(cell))])],
+          ),
+        ),
+      ));
+    });
+  }
+}
+
+class DailyOrdersChart extends StatelessWidget {
+  const DailyOrdersChart({super.key, required this.intervals});
+  final List<dynamic> intervals;
+
+  @override
+  Widget build(BuildContext context) {
+    final days = <MapEntry<DateTime, int>>[];
+    for (final row in intervals.whereType<Map>()) {
+      final date = DateTime.tryParse('${row['date_start'] ?? row['interval'] ?? ''}');
+      final subtotals = row['subtotals'];
+      final count = subtotals is Map ? int.tryParse('${subtotals['orders_count']}') : null;
+      if (date != null && count != null) days.add(MapEntry(date, count));
+    }
+    if (days.isEmpty) return const Text('No daily order data for this period.');
+    days.sort((a, b) => a.key.compareTo(b.key));
+    final peak = days.fold<int>(0, (max, day) => day.value > max ? day.value : max);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (peak > 0) Padding(
+        padding: const EdgeInsets.only(bottom: 14),
+        child: Text('Peak: ${days.where((day) => day.value == peak).map((day) => DateFormat('EEE, d MMM').format(day.key)).join(', ')} · $peak orders',
+          style: const TextStyle(fontWeight: FontWeight.w700)),
+      ),
+      SizedBox(height: 155, child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        itemCount: days.length,
+        itemBuilder: (context, index) {
+          final day = days[index];
+          final isPeak = peak > 0 && day.value == peak;
+          return SizedBox(width: 53, child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
+            Text('${day.value}', style: const TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 4),
+            Container(
+              width: 22, height: peak == 0 ? 3 : 3 + (day.value / peak * 88),
+              decoration: BoxDecoration(color: isPeak ? kRed : const Color(0xFF536A88),
+                borderRadius: BorderRadius.circular(5)),
+            ),
+            const SizedBox(height: 6),
+            Text(DateFormat('EEE').format(day.key), style: const TextStyle(fontSize: 11)),
+            Text(DateFormat('d MMM').format(day.key), style: const TextStyle(fontSize: 10)),
+          ]));
+        },
+      )),
+    ]);
+  }
+}
+
 class PerformanceReportsScreen extends StatefulWidget {
   const PerformanceReportsScreen({super.key});
 
@@ -951,61 +1079,52 @@ class _PerformanceReportsScreenState extends State<PerformanceReportsScreen> {
     final code = (data['currency'] ?? data['currency_code'] ?? '').toString();
     final currency = code.isEmpty ? '' : '$code ';
     final rows = googleAds
-        ? data['programs'] ?? data['campaigns'] ?? data['items'] ?? data['rows']
+        ? data['programs'] ?? data['campaigns'] ?? data['items'] ?? data['rows'] ?? data['products']
         : data['products'];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        for (final entry in labels.entries)
-          Card(
-            child: ListTile(
-              title: Text(entry.value),
-              trailing: Text(
-                formatValue(totals[entry.key], currency: monetary.contains(entry.key) ? currency : '', suffix: entry.key == 'roas' ? '×' : ''),
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-            ),
-          ),
-        if (rows is List && rows.whereType<Map<dynamic, dynamic>>().isNotEmpty)
-          ...<Widget>[
-            const SizedBox(height: 16),
-            Text(googleAds ? 'Campaign performance' : 'Top products', style: Theme.of(context).textTheme.titleLarge),
-            for (final row in rows.whereType<Map<dynamic, dynamic>>())
-              buildReportRow(row, currency),
+        ReportGrid(values: {
+          for (final entry in labels.entries)
+            entry.value: formatValue(totals[entry.key],
+              currency: monetary.contains(entry.key) ? currency : '',
+              suffix: entry.key == 'roas' ? '×' : ''),
+        }),
+        if (!googleAds && data['intervals'] is List) ...[
+          const SizedBox(height: 20),
+          SectionCard(title: 'Orders by day', subtitle: 'Daily order volume', child: DailyOrdersChart(intervals: data['intervals'] as List<dynamic>)),
+        ],
+        const SizedBox(height: 20),
+        Text(googleAds ? 'Campaign performance' : 'Top products', style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 10),
+        ResponsiveReportTable(
+          columns: googleAds
+            ? const ['Campaign', 'Spend', 'Conversions', 'Clicks', 'Impressions', 'Sales']
+            : const ['Product', 'Items sold', 'Net sales'],
+          rows: [
+            if (rows is List)
+              for (final row in rows.whereType<Map<dynamic, dynamic>>())
+                reportRow(row, currency),
           ],
-        if (!googleAds && data['intervals'] is List)
-          ...<Widget>[
-            const SizedBox(height: 16),
-            Text('Daily sales and orders', style: Theme.of(context).textTheme.titleLarge),
-            for (final day in (data['intervals'] as List).whereType<Map<dynamic, dynamic>>())
-              ListTile(
-                title: Text((day['interval'] ?? day['date_start'] ?? '—').toString()),
-                subtitle: Text('Orders: ${formatValue(day['subtotals'] is Map ? day['subtotals']['orders_count'] : null)}'),
-                trailing: Text(formatValue(day['subtotals'] is Map ? day['subtotals']['net_revenue'] : null, currency: currency)),
-              ),
-          ],
+        ),
       ],
     );
   }
 
-  Widget buildReportRow(Map<dynamic, dynamic> row, String currency) {
+  List<String> reportRow(Map<dynamic, dynamic> row, String currency) {
     final extended = row['extended_info'];
-    final name = row['name'] ??
-        row['campaign_name'] ??
-        (extended is Map ? extended['name'] : null) ??
-        row['product_id'] ??
-        row['id'] ??
-        '—';
+    final name = cleanHtml(row['name'] ?? row['campaign_name'] ??
+        (extended is Map ? extended['name'] : null) ?? row['product_id'] ?? row['id'] ?? '—');
     final values = row['totals'] ?? row['metrics'] ?? row['subtotals'];
     final metrics = values is Map ? values : row;
-    return ListTile(
-      title: Text(cleanHtml(name)),
-      subtitle: Text(googleAds
-          ? 'Spend: ${formatValue(metrics['spend'], currency: currency)} · Conversions: ${formatValue(metrics['conversions'])}'
-          : 'Items sold: ${formatValue(metrics['items_sold'])}'),
-      trailing: Text(formatValue(metrics[googleAds ? 'sales' : 'net_revenue'], currency: currency)),
-    );
+    if (googleAds) {
+      return [name, formatValue(metrics['spend'], currency: currency),
+        formatValue(metrics['conversions']), formatValue(metrics['clicks']),
+        formatValue(metrics['impressions']), formatValue(metrics['sales'], currency: currency)];
+    }
+    return [name, formatValue(metrics['items_sold']), formatValue(metrics['net_revenue'], currency: currency)];
   }
+
 }
 
 class DashboardScreen extends StatefulWidget {
@@ -1016,13 +1135,27 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   dynamic dashboard;
+  late Future<dynamic> dailyOrders;
   List<dynamic> customers = <dynamic>[];
   String? error;
   String preset = 'Today';
   DateTimeRange? customRange;
 
   @override
-  void initState() { super.initState(); load(); }
+  void initState() {
+    super.initState();
+    dailyOrders = loadDailyOrders();
+    load();
+  }
+
+  Future<dynamic> loadDailyOrders() {
+    final now = DateTime.now();
+    final format = DateFormat('yyyy-MM-dd');
+    return api.get('/reports/store', {
+      'from': format.format(now.subtract(const Duration(days: 13))),
+      'to': format.format(now),
+    }).catchError((Object error) => null);
+  }
 
   Map<String, String> get rangeQuery {
     final now = DateTime.now();
@@ -1069,8 +1202,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if(dashboard==null && error==null) return const Center(child:CircularProgressIndicator(color:kRed));
     if(error!=null) return ErrorPanel(message:error!, retry:load);
     final raw=cleanHtml(dashboard['currency_symbol']); final symbol=raw.isEmpty?'£':raw;
-    return RefreshIndicator(onRefresh:load,color:kRed,child:LayoutBuilder(builder:(context,constraints){
-      final columns=constraints.maxWidth>=1100?4:constraints.maxWidth>=650?2:1;
+    return RefreshIndicator(onRefresh:() async {
+      setState(() => dailyOrders = loadDailyOrders());
+      await load();
+    },color:kRed,child:LayoutBuilder(builder:(context,constraints){
+      final columns=constraints.maxWidth>=1100?4:constraints.maxWidth>=360?2:1;
       return ListView(padding:const EdgeInsets.all(20),children:<Widget>[
         Row(children:<Widget>[
           Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:<Widget>[
@@ -1093,7 +1229,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ActionChip(avatar:const Icon(Icons.date_range,size:18),label:Text(preset=='Custom'&&customRange!=null?'${DateFormat('dd MMM').format(customRange!.start)} - ${DateFormat('dd MMM').format(customRange!.end)}':'Custom'),onPressed:chooseCustom),
         ]),
         const SizedBox(height:18),
-        GridView.count(crossAxisCount:columns,shrinkWrap:true,physics:const NeverScrollableScrollPhysics(),crossAxisSpacing:14,mainAxisSpacing:14,childAspectRatio:columns==1?2.7:1.8,children:<Widget>[
+        GridView.count(crossAxisCount:columns,shrinkWrap:true,physics:const NeverScrollableScrollPhysics(),crossAxisSpacing:14,mainAxisSpacing:14,mainAxisExtent:104,children:<Widget>[
           MetricCard(title:'Total Orders',value:'${dashboard['total_orders']??0}',icon:Icons.shopping_bag_outlined),
           MetricCard(title:'Total Sales',value:money(dashboard['total_sales'],symbol),icon:Icons.payments_outlined),
           MetricCard(title:'Average Order',value:money(dashboard['average_order_value'],symbol),icon:Icons.analytics_outlined),
@@ -1104,6 +1240,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
           MetricCard(title:'Low Stock',value:'${dashboard['low_stock']??0}',icon:Icons.warning_amber_rounded),
         ]),
         const SizedBox(height:22),
+        SectionCard(
+          title: 'Orders by day', subtitle: 'Last 14 days',
+          child: FutureBuilder<dynamic>(future: dailyOrders, builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done && !snapshot.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            if (snapshot.hasError || snapshot.data == null) return const Text('Daily reporting is unavailable. Check the WordPress connector.');
+            final data = snapshot.data;
+            return DailyOrdersChart(intervals: data is Map && data['intervals'] is List
+                ? List<dynamic>.from(data['intervals'] as List) : const []);
+          }),
+        ),
+        const SizedBox(height: 22),
         SectionCard(title:'Recent Customers',subtitle:'Latest customer accounts',child:customers.isEmpty?const Padding(padding:EdgeInsets.all(24),child:Center(child:Text('No customers found'))):Column(children:customers.map<Widget>((raw){final c=Map<String,dynamic>.from(raw as Map);final name=cleanHtml(c['name']);return ListTile(contentPadding:const EdgeInsets.symmetric(horizontal:4),leading:CircleAvatar(backgroundColor:kRed.withValues(alpha:.1),child:Text(name.isNotEmpty?name[0].toUpperCase():'C',style:const TextStyle(color:kRed,fontWeight:FontWeight.bold))),title:Text(name,style:const TextStyle(fontWeight:FontWeight.w700)),subtitle:Text(cleanHtml(c['email'])),trailing:Text('${c['orders_count']??0} orders'));}).toList())),
         const SizedBox(height:24), const DeveloperFooter(),
       ]);
@@ -1127,19 +1276,19 @@ class MetricCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(18),
+        padding: const EdgeInsets.all(14),
         child: Row(
           children: <Widget>[
             Container(
-              width: 52,
-              height: 52,
+              width: 34,
+              height: 34,
               decoration: BoxDecoration(
                 color: kRed.withValues(alpha: 0.1),
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Icon(icon, color: kRed),
             ),
-            const SizedBox(width: 15),
+            const SizedBox(width: 9),
             Expanded(
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -1147,14 +1296,18 @@ class MetricCard extends StatelessWidget {
                 children: <Widget>[
                   Text(
                     value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontSize: 23,
+                      fontSize: 18,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
                   const SizedBox(height: 3),
                   Text(
                     title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: Colors.grey.shade600,
                       fontWeight: FontWeight.w500,
@@ -1250,6 +1403,13 @@ class _OrdersScreenState extends State<OrdersScreen> {
   Widget build(BuildContext context) {
     return Column(
       children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+          child: Row(children: [
+            Expanded(child: Text('Orders', style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800))),
+            if (!loading && error == null) Chip(label: Text('Page $page of $totalPages')),
+          ]),
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
           child: Row(
@@ -1512,14 +1672,86 @@ class _OrderDetailScreenState extends State<OrderDetailScreen> {
   Future<Uint8List> pdfBytes() async {final d=order!;final doc=pw.Document();final logo=await rootBundle.load('assets/pti-logo.svg');final svg=logo.buffer.asUint8List();doc.addPage(pw.MultiPage(pageFormat:PdfPageFormat.a4,margin:const pw.EdgeInsets.all(28),build:(ctx)=>[pw.Row(mainAxisAlignment:pw.MainAxisAlignment.spaceBetween,children:[pw.SvgImage(svg:utf8.decode(svg),width:180),pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.end,children:[pw.Text('INVOICE #${d['number']}',style:pw.TextStyle(fontSize:18,fontWeight:pw.FontWeight.bold)),pw.Text(cleanHtml(d['date_created']))])]),pw.SizedBox(height:18),pw.Divider(),pw.Row(crossAxisAlignment:pw.CrossAxisAlignment.start,children:[pw.Expanded(child:pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.start,children:[pw.Text('BILL TO',style:pw.TextStyle(fontWeight:pw.FontWeight.bold,color:PdfColor.fromHex('#C9131F'))),pw.Text(cleanHtml(d['customer_name'])),pw.Text(cleanHtml(d['billing']?['email'])),pw.Text(cleanHtml(d['billing']?['phone'])),pw.Text([cleanHtml(d['billing']?['address_1']),cleanHtml(d['billing']?['address_2']),cleanHtml(d['billing']?['city']),cleanHtml(d['billing']?['state']),cleanHtml(d['billing']?['postcode']),cleanHtml(d['billing']?['country'])].where((x)=>x.isNotEmpty).join(', '))])),pw.Expanded(child:pw.Column(crossAxisAlignment:pw.CrossAxisAlignment.start,children:[pw.Text('ORDER DETAILS',style:pw.TextStyle(fontWeight:pw.FontWeight.bold,color:PdfColor.fromHex('#C9131F'))),pw.Text('Status: ${cleanHtml(d['status']).toUpperCase()}'),pw.Text('Payment: ${cleanHtml(d['payment_method'])}')]))]),pw.SizedBox(height:20),pw.Table.fromTextArray(headers:['Item','Qty','Total'],data:lines.map((raw){final x=Map<String,dynamic>.from(raw as Map);return[cleanHtml(x['name']),'${x['quantity']}',money(x['total'],symbol)];}).toList(),headerDecoration:pw.BoxDecoration(color:PdfColor.fromHex('#222222')),headerStyle:pw.TextStyle(color:PdfColors.white,fontWeight:pw.FontWeight.bold)),pw.SizedBox(height:18),pw.Align(alignment:pw.Alignment.centerRight,child:pw.Container(width:220,child:pw.Column(children:[_pdfRow('Subtotal',money(d['subtotal']??d['total'],symbol)),_pdfRow('Shipping',money(d['shipping_total'],symbol)),_pdfRow('Discount',money(d['discount_total'],symbol)),pw.Divider(),_pdfRow('Total',money(d['total'],symbol),bold:true)]))),pw.SizedBox(height:25),pw.Center(child:pw.Text('Pet Trade Innovations • Generated by PTI Premium POS',style:const pw.TextStyle(fontSize:9,color:PdfColors.grey))) ]));return doc.save();}
   pw.Widget _pdfRow(String a,String b,{bool bold=false})=>pw.Padding(padding:const pw.EdgeInsets.symmetric(vertical:4),child:pw.Row(mainAxisAlignment:pw.MainAxisAlignment.spaceBetween,children:[pw.Text(a,style:bold?pw.TextStyle(fontWeight:pw.FontWeight.bold):null),pw.Text(b,style:bold?pw.TextStyle(fontWeight:pw.FontWeight.bold):null)]));
   Future<void> sharePdf() async {await Printing.sharePdf(bytes:await pdfBytes(),filename:'PTI-Invoice-${order!['number']}.pdf');}
-  Future<void> shareImage() async {final bytes=await screenshotController.capture(pixelRatio:2.2);if(bytes!=null)await Share.shareXFiles([XFile.fromData(bytes,mimeType:'image/png',name:'PTI-Invoice-${order!['number']}.png')],text:'Invoice #${order!['number']}');}
+  Future<void> shareImage() async {final bytes=await screenshotController.captureFromLongWidget(Material(
+      color: Colors.white,
+      child: SizedBox(width: 720, child: invoiceWidget()),
+    ), pixelRatio: 2, constraints: const BoxConstraints(maxWidth: 720));if(bytes!=null)await Share.shareXFiles([XFile.fromData(bytes,mimeType:'image/png',name:'PTI-Invoice-${order!['number']}.png')],text:'Invoice #${order!['number']}');}
 
-  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:Text(order==null?'Order Details':'Order #${order!['number']}'),actions:[PopupMenuButton<String>(onSelected:(v){if(v=='pdf')sharePdf();if(v=='image')shareImage();},itemBuilder:(_)=>const[PopupMenuItem(value:'pdf',child:ListTile(leading:Icon(Icons.picture_as_pdf),title:Text('Share as PDF'))),PopupMenuItem(value:'image',child:ListTile(leading:Icon(Icons.image_outlined),title:Text('Share as Image')))])]),body:loading?const Center(child:CircularProgressIndicator(color:kRed)):error!=null?ErrorPanel(message:error!,retry:load):ListView(padding:const EdgeInsets.all(20),children:<Widget>[
-    Card(child:Padding(padding:const EdgeInsets.all(18),child:Column(children:<Widget>[Row(children:<Widget>[Expanded(child:Text('#${order!['number']}',style:Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight:FontWeight.w800))),StatusChip(status:cleanHtml(order!['status']))]),const SizedBox(height:14),DropdownButtonFormField<String>(initialValue:statuses.contains(order!['status'])?order!['status'].toString():statuses.first,decoration:const InputDecoration(labelText:'Order Status',prefixIcon:Icon(Icons.sync_alt)),items:statuses.map((x)=>DropdownMenuItem(value:x,child:Text(x.toUpperCase()))).toList(),onChanged:updating?null:(v){if(v!=null)updateStatus(v);}),if(updating)...[const SizedBox(height:10),const LinearProgressIndicator(color:kRed)] ]))),
-    const SizedBox(height:14),SectionCard(title:'Order Attribution',subtitle:'Where this order came from',child:Column(children:[DetailRow(icon:Icons.travel_explore,label:'Source',value:cleanHtml(order!['source'])),DetailRow(icon:Icons.route,label:'Medium',value:cleanHtml(order!['source_medium'])),DetailRow(icon:Icons.campaign_outlined,label:'Campaign',value:cleanHtml(order!['source_campaign']))])),
-    const SizedBox(height:14),Screenshot(controller:screenshotController,child:invoiceWidget()),
-    const SizedBox(height:14),Row(children:[Expanded(child:FilledButton.icon(onPressed:sharePdf,icon:const Icon(Icons.picture_as_pdf),label:const Text('Share PDF'))),const SizedBox(width:10),Expanded(child:OutlinedButton.icon(onPressed:shareImage,icon:const Icon(Icons.image_outlined),label:const Text('Share Image')))]),
-  ]));
+
+  @override
+  Widget build(BuildContext context) {
+    final d = order;
+    final date = DateTime.tryParse('${d?['date_created'] ?? ''}');
+    final status = cleanHtml(d?['status']);
+    return Scaffold(
+      appBar: AppBar(title: Text(d == null ? 'Order Details' : 'Order #${d['number']}')),
+      body: loading
+        ? const Center(child: CircularProgressIndicator(color: kRed))
+        : error != null || d == null
+          ? ErrorPanel(message: error ?? 'Order not found.', retry: load)
+          : Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1050),
+              child: ListView(padding: const EdgeInsets.all(16), children: [
+                Container(
+                  padding: const EdgeInsets.all(22),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(22),
+                    gradient: const LinearGradient(colors: [Color(0xFF202B3D), Color(0xFF344B63)]),
+                  ),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Wrap(spacing: 12, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                      Text('Order #${d['number']}', style: const TextStyle(color: Colors.white, fontSize: 23, fontWeight: FontWeight.w800)),
+                      StatusChip(status: status),
+                    ]),
+                    if (date != null) Text(DateFormat('EEE, d MMM yyyy · HH:mm').format(date.toLocal()),
+                      style: const TextStyle(color: Colors.white70)),
+                    const SizedBox(height: 14),
+                    Text(money(d['total'], symbol), style: const TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w800)),
+                  ]),
+                ),
+                const SizedBox(height: 14),
+                DropdownButtonFormField<String>(
+                  initialValue: statuses.contains(status) ? status : null,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Order status', prefixIcon: Icon(Icons.sync_alt)),
+                  items: [for (final value in statuses) DropdownMenuItem(value: value, child: Text(value.toUpperCase()))],
+                  onChanged: updating ? null : (value) { if (value != null) updateStatus(value); },
+                ),
+                if (updating) const LinearProgressIndicator(),
+                const SizedBox(height: 14),
+                SectionCard(title: 'Customer & payment', subtitle: 'Billing contact and payment method', child: Column(children: [
+                  DetailRow(icon: Icons.person_outline, label: 'Customer', value: cleanHtml(d['customer_name'])),
+                  DetailRow(icon: Icons.email_outlined, label: 'Email', value: cleanHtml(d['billing']?['email'] ?? d['email'])),
+                  DetailRow(icon: Icons.phone_outlined, label: 'Phone', value: cleanHtml(d['billing']?['phone'] ?? d['phone'])),
+                  DetailRow(icon: Icons.payment_outlined, label: 'Payment', value: cleanHtml(d['payment_method'])),
+                ])),
+                const SizedBox(height: 14),
+                SectionCard(title: 'Order items', subtitle: 'Products and line totals', child: ResponsiveReportTable(
+                  columns: const ['Product', 'Qty', 'Total'],
+                  rows: [
+                    for (final item in lines.whereType<Map>())
+                      [cleanHtml(item['name']), '${item['quantity'] ?? '—'}', money(item['total'], symbol)],
+                  ],
+                )),
+                const SizedBox(height: 14),
+                SectionCard(title: 'Order attribution', subtitle: 'Source and campaign recorded by WooCommerce', child: Column(children: [
+                  DetailRow(icon: Icons.travel_explore, label: 'Source', value: cleanHtml(d['source'])),
+                  DetailRow(icon: Icons.route, label: 'Medium', value: cleanHtml(d['source_medium'])),
+                  DetailRow(icon: Icons.campaign_outlined, label: 'Campaign', value: cleanHtml(d['source_campaign'])),
+                ])),
+                const SizedBox(height: 14),
+                Wrap(spacing: 10, runSpacing: 10, children: [
+                  FilledButton.icon(onPressed: sharePdf, icon: const Icon(Icons.picture_as_pdf), label: const Text('Share PDF')),
+                  OutlinedButton.icon(onPressed: shareImage, icon: const Icon(Icons.image_outlined), label: const Text('Share Image')),
+                ]),
+              ]),
+            ),
+          ),
+    );
+  }
+
 }
 
 class ProductsScreen extends StatefulWidget {
