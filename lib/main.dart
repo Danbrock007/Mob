@@ -819,6 +819,195 @@ class _MainShellState extends State<MainShell> {
   }
 }
 
+
+class PerformanceReportsScreen extends StatefulWidget {
+  const PerformanceReportsScreen({super.key});
+
+  @override
+  State<PerformanceReportsScreen> createState() => _PerformanceReportsScreenState();
+}
+
+class _PerformanceReportsScreenState extends State<PerformanceReportsScreen> {
+  bool googleAds = false;
+  late DateTimeRange range;
+  late Future<dynamic> report;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    range = DateTimeRange(start: DateTime(now.year, now.month), end: now);
+    report = loadReport();
+  }
+
+  Future<dynamic> loadReport() {
+    final slug = googleAds ? 'google-ads' : 'store';
+    final format = DateFormat('yyyy-MM-dd');
+    return api.get('/reports/$slug', <String, String>{
+      'from': format.format(range.start),
+      'to': format.format(range.end),
+    });
+  }
+
+  void refresh() => setState(() => report = loadReport());
+
+  Future<void> pickDates() async {
+    final now = DateTime.now();
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: now,
+      initialDateRange: range,
+    );
+    if (!mounted || picked == null) return;
+    if (picked.end.difference(picked.start).inDays > 365) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Select a date range of up to 366 days.')),
+      );
+      return;
+    }
+    setState(() {
+      range = picked;
+      report = loadReport();
+    });
+  }
+
+  String formatValue(dynamic value, {String currency = '', String suffix = ''}) {
+    final number = num.tryParse(value?.toString() ?? '');
+    if (number == null) return '—';
+    return '$currency${NumberFormat('#,##0.##').format(number)}$suffix';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dates = DateFormat('d MMM yyyy');
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Performance Reports'),
+        actions: <Widget>[
+          IconButton(tooltip: 'Refresh report', onPressed: refresh, icon: const Icon(Icons.refresh)),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: <Widget>[
+          Wrap(
+            spacing: 8,
+            children: <Widget>[
+              ChoiceChip(label: const Text('Store Analytics'), selected: !googleAds, onSelected: (_) => selectReport(false)),
+              ChoiceChip(label: const Text('Google Ads'), selected: googleAds, onSelected: (_) => selectReport(true)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: pickDates,
+            icon: const Icon(Icons.date_range),
+            label: Text('${dates.format(range.start)} – ${dates.format(range.end)}'),
+          ),
+          const SizedBox(height: 16),
+          FutureBuilder<dynamic>(
+            key: ValueKey<Future<dynamic>>(report),
+            future: report,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator(color: kRed));
+              }
+              if (snapshot.hasError) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const Text('Unable to load the report.', style: TextStyle(fontWeight: FontWeight.bold)),
+                    Text(snapshot.error.toString().replaceFirst('Exception: ', '')),
+                    const Text('Check that the updated PTI POS connector is active on WordPress.'),
+                    TextButton(onPressed: refresh, child: const Text('Try again')),
+                  ],
+                );
+              }
+              final data = snapshot.data;
+              if (data is! Map || data['totals'] is! Map) {
+                return const Text('No report totals are available for this date range.');
+              }
+              return buildReport(data, data['totals'] as Map);
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  void selectReport(bool ads) {
+    if (googleAds == ads) return;
+    setState(() {
+      googleAds = ads;
+      report = loadReport();
+    });
+  }
+
+  Widget buildReport(Map<dynamic, dynamic> data, Map<dynamic, dynamic> totals) {
+    final labels = googleAds
+        ? <String, String>{'spend': 'Ad spend', 'sales': 'Ads-attributed sales', 'conversions': 'Conversions', 'clicks': 'Clicks', 'impressions': 'Impressions', 'roas': 'ROAS', 'cost_per_conversion': 'Cost per conversion'}
+        : <String, String>{'total_sales': 'Total sales', 'net_revenue': 'Net sales', 'orders_count': 'Orders', 'avg_order_value': 'Average order value', 'refunds': 'Returns', 'shipping': 'Shipping', 'num_items_sold': 'Items sold'};
+    const monetary = <String>{'spend', 'sales', 'cost_per_conversion', 'total_sales', 'net_revenue', 'avg_order_value', 'refunds', 'shipping'};
+    final code = (data['currency'] ?? data['currency_code'] ?? '').toString();
+    final currency = code.isEmpty ? '' : '$code ';
+    final rows = googleAds
+        ? data['programs'] ?? data['campaigns'] ?? data['items'] ?? data['rows']
+        : data['products'];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        for (final entry in labels.entries)
+          Card(
+            child: ListTile(
+              title: Text(entry.value),
+              trailing: Text(
+                formatValue(totals[entry.key], currency: monetary.contains(entry.key) ? currency : '', suffix: entry.key == 'roas' ? '×' : ''),
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
+        if (rows is List && rows.whereType<Map<dynamic, dynamic>>().isNotEmpty)
+          ...<Widget>[
+            const SizedBox(height: 16),
+            Text(googleAds ? 'Campaign performance' : 'Top products', style: Theme.of(context).textTheme.titleLarge),
+            for (final row in rows.whereType<Map<dynamic, dynamic>>())
+              buildReportRow(row, currency),
+          ],
+        if (!googleAds && data['intervals'] is List)
+          ...<Widget>[
+            const SizedBox(height: 16),
+            Text('Daily sales and orders', style: Theme.of(context).textTheme.titleLarge),
+            for (final day in (data['intervals'] as List).whereType<Map<dynamic, dynamic>>())
+              ListTile(
+                title: Text((day['interval'] ?? day['date_start'] ?? '—').toString()),
+                subtitle: Text('Orders: ${formatValue(day['subtotals'] is Map ? day['subtotals']['orders_count'] : null)}'),
+                trailing: Text(formatValue(day['subtotals'] is Map ? day['subtotals']['net_revenue'] : null, currency: currency)),
+              ),
+          ],
+      ],
+    );
+  }
+
+  Widget buildReportRow(Map<dynamic, dynamic> row, String currency) {
+    final extended = row['extended_info'];
+    final name = row['name'] ??
+        row['campaign_name'] ??
+        (extended is Map ? extended['name'] : null) ??
+        row['product_id'] ??
+        row['id'] ??
+        '—';
+    final values = row['totals'] ?? row['metrics'] ?? row['subtotals'];
+    final metrics = values is Map ? values : row;
+    return ListTile(
+      title: Text(cleanHtml(name)),
+      subtitle: Text(googleAds
+          ? 'Spend: ${formatValue(metrics['spend'], currency: currency)} · Conversions: ${formatValue(metrics['conversions'])}'
+          : 'Items sold: ${formatValue(metrics['items_sold'])}'),
+      trailing: Text(formatValue(metrics[googleAds ? 'sales' : 'net_revenue'], currency: currency)),
+    );
+  }
+}
+
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
   @override
@@ -890,6 +1079,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ])),
           IconButton.filledTonal(onPressed:load,icon:const Icon(Icons.refresh)),
         ]),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const PerformanceReportsScreen()),
+          ),
+          icon: const Icon(Icons.bar_chart_outlined),
+          label: const Text('Performance Reports'),
+        ),
         const SizedBox(height:14),
         Wrap(spacing:8,runSpacing:8,children:<Widget>[
           ...['Today','Yesterday','Last 7 Days','Last 30 Days','This Month','All Time'].map((x)=>ChoiceChip(label:Text(x),selected:preset==x,onSelected:(_){setState(()=>preset=x);load();})),
