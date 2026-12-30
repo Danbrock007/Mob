@@ -1675,7 +1675,7 @@ class _OrderDetailScreenState extends State<OrderDetailScreen> {
   Future<void> shareImage() async {final bytes=await screenshotController.captureFromLongWidget(Material(
       color: Colors.white,
       child: SizedBox(width: 720, child: invoiceWidget()),
-    ), pixelRatio: 2, constraints: const BoxConstraints(maxWidth: 720));if(bytes!=null)await Share.shareXFiles([XFile.fromData(bytes,mimeType:'image/png',name:'PTI-Invoice-${order!['number']}.png')],text:'Invoice #${order!['number']}');}
+    ), pixelRatio: 2, constraints: const BoxConstraints(maxWidth: 720));await Share.shareXFiles([XFile.fromData(bytes,mimeType:'image/png',name:'PTI-Invoice-${order!['number']}.png')],text:'Invoice #${order!['number']}');}
 
 
   @override
@@ -2708,7 +2708,7 @@ class _PosScreenState extends State<PosScreen> {
   Widget reviewStep() => ListView(padding: const EdgeInsets.all(16), children: [
     SectionCard(title:'Order Items',subtitle:'${cart.length} product lines',child:Column(children:cart.values.map((x)=>Card(child:ListTile(
       leading:ProductImage(url:x['image']?.toString()??'',width:52,height:52),title:Text(x['name'],style:const TextStyle(fontWeight:FontWeight.w700)),subtitle:Text(money((x['price'] as double)*(x['quantity'] as int))),
-      trailing:Row(mainAxisSize:MainAxisSize.min,children:[IconButton(onPressed:(){final q=x['quantity'] as int;if(q<=1)cart.remove(x['product_id']);else x['quantity']=q-1;setState((){});},icon:const Icon(Icons.remove_circle_outline)),Text('${x['quantity']}',style:const TextStyle(fontWeight:FontWeight.w800)),IconButton(onPressed:(){x['quantity']=(x['quantity'] as int)+1;setState((){});},icon:const Icon(Icons.add_circle_outline))]),
+      trailing:Row(mainAxisSize:MainAxisSize.min,children:[IconButton(onPressed:(){final q=x['quantity'] as int;if (q <= 1) { cart.remove(x['product_id']); } else { x['quantity'] = q - 1; }setState((){});},icon:const Icon(Icons.remove_circle_outline)),Text('${x['quantity']}',style:const TextStyle(fontWeight:FontWeight.w800)),IconButton(onPressed:(){x['quantity']=(x['quantity'] as int)+1;setState((){});},icon:const Icon(Icons.add_circle_outline))]),
     ))).toList())),const SizedBox(height:14),
     SectionCard(title:'Customer',subtitle:'Invoice recipient',child:Column(children:[DetailRow(icon:Icons.person,label:'Name',value:'${firstNameController.text} ${lastNameController.text}'.trim()),DetailRow(icon:Icons.phone,label:'Phone',value:phoneController.text),DetailRow(icon:Icons.email,label:'Email',value:emailController.text),DetailRow(icon:Icons.location_on,label:'Location',value:[addressController.text,cityController.text,postcodeController.text].where((x)=>x.trim().isNotEmpty).join(', '))])),const SizedBox(height:14),
     SectionCard(title:'Payment Gateway',subtitle:'Select payment method for this order',child:DropdownButtonFormField<String>(value:selectedGateway,items:gateways.map((g)=>DropdownMenuItem<String>(value:g['id'].toString(),child:Text(cleanHtml(g['title'])))).toList(),onChanged:(v)=>setState(()=>selectedGateway=v??selectedGateway),decoration:const InputDecoration(prefixIcon:Icon(Icons.payment),labelText:'Payment method'))),const SizedBox(height:14),
